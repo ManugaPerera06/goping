@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"html/template"
+	"log"
 	"net/http"
 	"os"
 	"sync"
@@ -14,6 +16,50 @@ type Result struct {
 	Status   int
 	Duration time.Duration
 	Err      error
+}
+
+const pageHTML = `<!DOCTYPE html>
+<html>
+<head>
+	<meta charset="utf-8">
+	<meta http-equiv="refresh" content="30">
+	<title>GoPing Dashboard</title>
+	<style>
+		body { font-family: sans-serif; max-width: 800px; margin: 40px auto; padding: 0 16px; }
+		table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+		th, td { text-align: left; padding: 10px; border-bottom: 1px solid #ddd; }
+		th { background: #f5f5f5; }
+		.up { color: #1a7f37; font-weight: bold; }
+		.down { color: #cf222e; font-weight: bold; }
+		.muted { color: #666; font-size: 0.9em; }
+	</style>
+</head>
+<body>
+	<h1>GoPing Dashboard</h1>
+	<p class="muted">Last checked: {{.CheckedAt}} (page refreshes every 30 seconds)</p>
+	<table>
+		<tr><th>URL</th><th>Status</th><th>Response Time</th><th>Details</th></tr>
+		{{range .Results}}
+		<tr>
+			<td>{{.URL}}</td>
+			{{if .Up}}
+				<td class="up">🟢 UP</td>
+				<td>{{.Duration.Milliseconds}} ms</td>
+				<td class="muted">HTTP {{.Status}}</td>
+			{{else}}
+				<td class="down">🔴 DOWN</td>
+				<td>—</td>
+				<td class="muted">{{if .Err}}{{.Err}}{{else}}HTTP {{.Status}}{{end}}</td>
+			{{end}}
+		</tr>
+		{{end}}
+	</table>
+</body>
+</html>`
+
+type PageData struct {
+	Results   []Result
+	CheckedAt string
 }
 
 func checkURL(url string) Result {
@@ -34,6 +80,22 @@ func checkURL(url string) Result {
 	}
 }
 
+func checkAll(urls []string) []Result {
+	results := make([]Result, len(urls))
+	var wg sync.WaitGroup
+
+	for i, url := range urls {
+		wg.Add(1)
+		go func(i int, u string) {
+			defer wg.Done()
+			results[i] = checkURL(u)
+		}(i, url)
+	}
+
+	wg.Wait()
+	return results
+}
+
 func main() {
 	urls := os.Args[1:]
 	if len(urls) == 0 {
@@ -41,28 +103,24 @@ func main() {
 		return
 	}
 
-	results := make(chan Result)
-	var wg sync.WaitGroup
+	tmpl := template.Must(template.New("page").Parse(pageHTML))
 
-	for _, url := range urls {
-		wg.Add(1)
-		go func(u string) {
-			defer wg.Done()
-			results <- checkURL(u)
-		}(url)
-	}
-
-	// Close the channel once all goroutines finish
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	for r := range results {
-		if r.Up {
-			fmt.Printf("UP    %s [%d] %v\n", r.URL, r.Status, r.Duration.Round(time.Millisecond))
-		} else {
-			fmt.Printf("DOWN  %s (%v)\n", r.URL, r.Err)
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
 		}
-	}
+
+		data := PageData{
+			Results:   checkAll(urls),
+			CheckedAt: time.Now().Format("15:04:05"),
+		}
+
+		if err := tmpl.Execute(w, data); err != nil {
+			log.Println("template error:", err)
+		}
+	})
+
+	fmt.Println("Dashboard running at http://localhost:8080")
+	log.Fatal(http.ListenAndServe(":8080", nil))
 }
